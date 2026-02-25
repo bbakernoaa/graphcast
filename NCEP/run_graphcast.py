@@ -1,4 +1,4 @@
-'''
+"""
 Description: Script to call the graphcast model using gdas products
 Author: Sadegh Sadeghi Tabas (sadegh.tabas@noaa.gov)
 Revision history:
@@ -9,64 +9,105 @@ Revision history:
     -20240731: Sadegh Tabas, added grib2 file for F000
     -20240815: Sadegh Tabas, update the directory of fine tuned model parameters
     -20240911: Linlin Cui, temporarily disable deleting input file in this script and enable it in run_graphcast_exp.py script
-'''
-import os
+"""
+
+from __future__ import annotations
+
 import argparse
-from datetime import timedelta
 import dataclasses
 import functools
+import os
 import re
+from typing import Any, Optional
+
+import boto3
 import haiku as hk
 import jax
 import numpy as np
-import xarray
-import boto3
 import pandas as pd
-
-from graphcast import autoregressive
-from graphcast import casting
-from graphcast import checkpoint
-from graphcast import data_utils
-from graphcast import graphcast
-from graphcast import normalization
-from graphcast import rollout
+import xarray as xr
+from graphcast import (
+    autoregressive,
+    casting,
+    checkpoint,
+    data_utils,
+    graphcast,
+    normalization,
+    rollout,
+)
 
 
 class GraphCastModel:
-    def __init__(self, pretrained_model_path, gdas_data_path, output_dir=None, num_pressure_levels=13, forecast_length=40, method='iris'):
+    """Wrapper class for running GraphCast predictions.
+
+    This class handles loading the pre-trained model, preparing input data,
+    running the model using JAX, and saving/uploading the results.
+    """
+
+    def __init__(
+        self,
+        pretrained_model_path: str,
+        gdas_data_path: str,
+        output_dir: Optional[str] = None,
+        num_pressure_levels: int = 13,
+        forecast_length: int = 40,
+        method: str = "iris",
+    ):
+        """Initializes the GraphCastModel.
+
+        Args:
+            pretrained_model_path: Path to the pre-trained model weights and stats.
+            gdas_data_path: Path to the input GDAS data in NetCDF format.
+            output_dir: Directory to save the forecast outputs.
+            num_pressure_levels: Number of pressure levels used by the model (13 or 37).
+            forecast_length: Number of 6-hourly forecast steps to generate.
+            method: Method for GRIB2 conversion ('iris' or 'grib2io').
+        """
         self.pretrained_model_path = pretrained_model_path
         self.gdas_data_path = gdas_data_path
         self.forecast_length = forecast_length
         self.num_pressure_levels = num_pressure_levels
         self.method = method
-        
+
         if output_dir is None:
-            self.output_dir = os.path.join(os.getcwd(), f"forecasts_{str(self.num_pressure_levels)}_levels")  # Use current directory if not specified
+            self.output_dir = os.path.join(
+                os.getcwd(), f"forecasts_{str(self.num_pressure_levels)}_levels"
+            )
         else:
-            self.output_dir = os.path.join(output_dir, f"forecasts_{str(self.num_pressure_levels)}_levels")
+            self.output_dir = os.path.join(
+                output_dir, f"forecasts_{str(self.num_pressure_levels)}_levels"
+            )
         os.makedirs(self.output_dir, exist_ok=True)
-        
-        self.params = None
-        self.state = {}
-        self.model_config = None
-        self.task_config = None
-        self.diffs_stddev_by_level = None
-        self.mean_by_level = None
-        self.stddev_by_level = None
-        self.current_batch = None
-        self.inputs = None
-        self.targets = None
-        self.forcings = None
+
+        self.params: Any = None
+        self.state: dict = {}
+        self.model_config: Any = None
+        self.task_config: Any = None
+        self.diffs_stddev_by_level: Optional[xr.Dataset] = None
+        self.mean_by_level: Optional[xr.Dataset] = None
+        self.stddev_by_level: Optional[xr.Dataset] = None
+        self.current_batch: Optional[xr.Dataset] = None
+        self.inputs: Optional[xr.Dataset] = None
+        self.targets: Optional[xr.Dataset] = None
+        self.forcings: Optional[xr.Dataset] = None
         self.s3_bucket_name = "noaa-nws-graphcastgfs-pds"
-        self.dates = None
-        
+        self.dates: Optional[pd.DatetimeIndex] = None
+        self.model: Any = None
 
     def load_pretrained_model(self):
-        """Load pre-trained GraphCast model."""
-        if self.num_pressure_levels==13:
-            model_weights_path = f"{self.pretrained_model_path}/params/GCGFSv2_finetuned - GDAS - ERA5 - resolution 0.25 - pressure levels 13 - mesh 2to6 - precipitation output only.npz"
+        """Loads pre-trained GraphCast model weights and configuration."""
+        if self.num_pressure_levels == 13:
+            model_weights_path = (
+                f"{self.pretrained_model_path}/params/GCGFSv2_finetuned - GDAS - ERA5"
+                " - resolution 0.25 - pressure levels 13 - mesh 2to6 - precipitation"
+                " output only.npz"
+            )
         else:
-            model_weights_path = f"{self.pretrained_model_path}/params/GraphCast - ERA5 1979-2017 - resolution 0.25 - pressure levels 37 - mesh 2to6 - precipitation input and output.npz"
+            model_weights_path = (
+                f"{self.pretrained_model_path}/params/GraphCast - ERA5 1979-2017"
+                " - resolution 0.25 - pressure levels 37 - mesh 2to6 - precipitation"
+                " input and output.npz"
+            )
 
         with open(model_weights_path, "rb") as f:
             ckpt = checkpoint.load(f, graphcast.CheckPoint)
@@ -76,223 +117,285 @@ class GraphCastModel:
             self.task_config = ckpt.task_config
 
     def load_gdas_data(self):
-        """Load GDAS data."""
-        #with open(gdas_data_path, "rb") as f:
-        #    self.current_batch = xarray.load_dataset(f).compute()
-        self.current_batch = xarray.load_dataset(self.gdas_data_path).compute()
-        self.dates =  pd.to_datetime(self.current_batch.datetime.values)
-        
-        if (self.forecast_length + 2) > len(self.current_batch['time']):
-            print('Updating batch dataset to account for forecast length')
-            
-            diff = int(self.forecast_length + 2 - len(self.current_batch['time']))
+        """Loads and prepares GDAS data for GraphCast."""
+        self.current_batch = xr.load_dataset(self.gdas_data_path).compute()
+        # Shape: [batch, time, lat, lon, level] for 3D variables
+        # Shape: [batch, time, lat, lon] for 2D variables
+        self.dates = pd.to_datetime(self.current_batch.datetime.values)
+
+        if (self.forecast_length + 2) > len(self.current_batch["time"]):
+            print("Updating batch dataset to account for forecast length")
+
+            diff = int(self.forecast_length + 2 - len(self.current_batch["time"]))
             ds = self.current_batch
 
             # time and datetime update
-            curr_time_range = ds['time'].values.astype('timedelta64[ns]')
-            new_time_range = (np.arange(len(curr_time_range) + diff) * np.timedelta64(6, 'h')).astype('timedelta64[ns]')
-            ds = ds.reindex(time = new_time_range)
-            curr_datetime_range = ds['datetime'][0].values.astype('datetime64[ns]')
-            new_datetime_range = curr_datetime_range[0] + np.arange(len(curr_time_range) + diff) * np.timedelta64(6, 'h')
-            ds['datetime'][0]= new_datetime_range
+            curr_time_range = ds["time"].values.astype("timedelta64[ns]")
+            new_time_range = (
+                np.arange(len(curr_time_range) + diff) * np.timedelta64(6, "h")
+            ).astype("timedelta64[ns]")
+            ds = ds.reindex(time=new_time_range)
+            curr_datetime_range = ds["datetime"][0].values.astype("datetime64[ns]")
+            new_datetime_range = curr_datetime_range[0] + np.arange(
+                len(curr_time_range) + diff
+            ) * np.timedelta64(6, "h")
+            ds["datetime"][0] = new_datetime_range
 
             self.current_batch = ds
-            print('batch dataset updated')
-            
-        
+            print("batch dataset updated")
+
     def extract_inputs_targets_forcings(self):
-        """Extract inputs, targets, and forcings from the loaded data."""
-        self.inputs, self.targets, self.forcings = data_utils.extract_inputs_targets_forcings(
-            self.current_batch, target_lead_times=slice("6h", f"{self.forecast_length*6}h"), **dataclasses.asdict(self.task_config)
+        """Extracts inputs, targets, and forcings from the loaded data."""
+        self.inputs, self.targets, self.forcings = (
+            data_utils.extract_inputs_targets_forcings(
+                self.current_batch,
+                target_lead_times=slice("6h", f"{self.forecast_length * 6}h"),
+                **dataclasses.asdict(self.task_config),
+            )
         )
 
     def load_normalization_stats(self):
-        """Load normalization stats."""
-        
-        diffs_stddev_path = f"{self.pretrained_model_path}/stats/diffs_stddev_by_level.nc"
+        """Loads normalization statistics (mean and stddev)."""
+        diffs_stddev_path = (
+            f"{self.pretrained_model_path}/stats/diffs_stddev_by_level.nc"
+        )
         mean_path = f"{self.pretrained_model_path}/stats/mean_by_level.nc"
         stddev_path = f"{self.pretrained_model_path}/stats/stddev_by_level.nc"
-        
-        with open(diffs_stddev_path, "rb") as f:
-            self.diffs_stddev_by_level = xarray.load_dataset(f).compute()
-        with open(mean_path, "rb") as f:
-            self.mean_by_level = xarray.load_dataset(f).compute()
-        with open(stddev_path, "rb") as f:
-            self.stddev_by_level = xarray.load_dataset(f).compute()
-    
-    # Jax doesn't seem to like passing configs as args through the jit. Passing it
-    # in via partial (instead of capture by closure) forces jax to invalidate the
-    # jit cache if you change configs.
-    def _with_configs(self, fn):
-        return functools.partial(fn, model_config=self.model_config, task_config=self.task_config,)
 
-    # Always pass params and state, so the usage below are simpler
+        with open(diffs_stddev_path, "rb") as f:
+            self.diffs_stddev_by_level = xr.load_dataset(f).compute()
+        with open(mean_path, "rb") as f:
+            self.mean_by_level = xr.load_dataset(f).compute()
+        with open(stddev_path, "rb") as f:
+            self.stddev_by_level = xr.load_dataset(f).compute()
+
+    def _with_configs(self, fn):
+        """Wraps a function with model and task configurations."""
+        return functools.partial(
+            fn,
+            model_config=self.model_config,
+            task_config=self.task_config,
+        )
+
     def _with_params(self, fn):
+        """Wraps a function with model parameters and state."""
         return functools.partial(fn, params=self.params, state=self.state)
 
-    # Deepmind models aren't stateful, so the state is always empty, so just return the
-    # predictions. This is requiredy by the rollout code, and generally simpler.
     @staticmethod
     def _drop_state(fn):
+        """Drops the state from the output of a function."""
         return lambda **kw: fn(**kw)[0]
 
     def load_model(self):
+        """Constructs and JIT-compiles the GraphCast model."""
+
         def construct_wrapped_graphcast(model_config, task_config):
             """Constructs and wraps the GraphCast Predictor."""
-            # Deeper one-step predictor.
             predictor = graphcast.GraphCast(model_config, task_config)
-
-            # Modify inputs/outputs to `graphcast.GraphCast` to handle conversion to
-            # from/to float32 to/from BFloat16.
             predictor = casting.Bfloat16Cast(predictor)
-
-            # Modify inputs/outputs to `casting.Bfloat16Cast` so the casting to/from
-            # BFloat16 happens after applying normalization to the inputs/targets.
-            predictor = normalization.InputsAndResiduals(predictor, diffs_stddev_by_level=self.diffs_stddev_by_level, mean_by_level=self.mean_by_level, stddev_by_level=self.stddev_by_level,)
-
-            # Wraps everything so the one-step model can produce trajectories.
-            predictor = autoregressive.Predictor(predictor, gradient_checkpointing=True,)
+            predictor = normalization.InputsAndResiduals(
+                predictor,
+                diffs_stddev_by_level=self.diffs_stddev_by_level,
+                mean_by_level=self.mean_by_level,
+                stddev_by_level=self.stddev_by_level,
+            )
+            predictor = autoregressive.Predictor(
+                predictor,
+                gradient_checkpointing=True,
+            )
             return predictor
 
         @hk.transform_with_state
-        def run_forward(model_config, task_config, inputs, targets_template, forcings,):
-            predictor = construct_wrapped_graphcast(model_config, task_config)
-            return predictor(inputs, targets_template=targets_template, forcings=forcings,)
-        
-        jax.jit(self._with_configs(run_forward.init))
-        self.model = self._drop_state(self._with_params(jax.jit(self._with_configs(run_forward.apply))))
-    
- 
-    def get_predictions(self):
-        """Run GraphCast and save forecasts to a NetCDF file."""
+        def run_forward(
+            model_config,
+            task_config,
+            inputs: xr.Dataset,
+            targets_template: xr.Dataset,
+            forcings: xr.Dataset,
+        ):
+            """Forward pass of the GraphCast model.
 
-        print (f"start running GraphCast for {self.forecast_length} steps --> {self.forecast_length*6} hours.")
+            Args:
+                model_config: Model configuration.
+                task_config: Task configuration.
+                inputs: Input dataset. Shapes typically [batch=1, time=2, lat=721, lon=1440, level=13/37].
+                targets_template: Template for target dataset. Shapes typically [batch=1, time=N, lat=721, lon=1440, level=13/37].
+                forcings: Forcings dataset. Shapes typically [batch=1, time=N+2, lat=721, lon=1440, level=13/37].
+
+            Returns:
+                The predicted trajectory.
+            """
+            predictor = construct_wrapped_graphcast(model_config, task_config)
+            return predictor(
+                inputs, targets_template=targets_template, forcings=forcings
+            )
+
+        jax.jit(self._with_configs(run_forward.init))
+        self.model = self._drop_state(
+            self._with_params(jax.jit(self._with_configs(run_forward.apply)))
+        )
+
+    def get_predictions(self):
+        """Runs GraphCast and generates forecasts.
+
+        Returns:
+            xarray.Dataset: The generated forecasts.
+        """
+        print(
+            f"Start running GraphCast for {self.forecast_length} steps "
+            f"--> {self.forecast_length * 6} hours."
+        )
         self.load_model()
-           
-        # output = self.model(self.model ,rng=jax.random.PRNGKey(0), inputs=self.inputs, targets_template=self.targets * np.nan, forcings=self.forcings,)
-        forecasts = rollout.chunked_prediction(self.model, rng=jax.random.PRNGKey(0), inputs=self.inputs, targets_template=self.targets * np.nan, forcings=self.forcings,)
-        
-        # filename = f"forecasts_levels-{self.num_pressure_levels}_steps-{self.forecast_length}.nc"
-        # output_netcdf = os.path.join(self.output_dir, filename)
-        # 
-        # #save forecasts
-        # forecasts.to_netcdf(output_netcdf)
-        # print (f"GraphCast run completed successfully, you can find the GraphCast forecasts in the following directory:\n {output_netcdf}")
+
+        forecasts = rollout.chunked_prediction(
+            self.model,
+            rng=jax.random.PRNGKey(0),
+            inputs=self.inputs,
+            targets_template=self.targets * np.nan,
+            forcings=self.forcings,
+        )
 
         self.save_grib2(forecasts)
+        return forecasts
 
-    def save_grib2(self, forecasts):
+    def save_grib2(self, forecasts: xr.Dataset):
+        """Saves forecasts in GRIB2 format.
 
+        Args:
+            forecasts: The forecast dataset to save.
+        """
         # Call and save f000 in grib2
         ds = self.current_batch
-        ds = ds.drop_vars(['geopotential_at_surface','land_sea_mask', 'total_precipitation_6hr'])
+        ds = ds.drop_vars(
+            ["geopotential_at_surface", "land_sea_mask", "total_precipitation_6hr"]
+        )
         for var in ds.data_vars:
-            if 'long_name' in ds[var].attrs:
-                del ds[var].attrs['long_name']
+            if "long_name" in ds[var].attrs:
+                del ds[var].attrs["long_name"]
         ds = ds.isel(time=slice(1, 2))
-        ds['time'] = ds['time'] - pd.Timedelta(hours=6)
+        ds["time"] = ds["time"] - pd.Timedelta(hours=6)
 
-        if self.method == 'iris':
-
+        if self.method == "iris":
             from utils.nc2grib import Netcdf2Grib
 
             converter = Netcdf2Grib()
-
-            #save f000
             converter.save_grib2(self.dates, ds, self.output_dir)
-        
-            # Call and save forecasts in grib2
             converter.save_grib2(self.dates, forecasts, self.output_dir)
 
-        elif self.method == 'grib2io':
-
+        elif self.method == "grib2io":
             from utils.grib2io import Netcdf2Grib
 
             converter = Netcdf2Grib(self.dates[0][1])
-
-            #save f000
             converter.save_grib2(ds, self.output_dir)
-        
-            # Call and save forecasts in grib2
             converter.save_grib2(forecasts, self.output_dir)
-
         else:
-            raise ValueError(f'method {self.method} is not supported!')
-    
-    def upload_to_s3(self, keep_data):
-        s3 = boto3.client('s3')
-        
+            raise ValueError(f"method {self.method} is not supported!")
+
+    def upload_to_s3(self, keep_data: bool):
+        """Uploads input and forecast data to S3 bucket.
+
+        Args:
+            keep_data: Whether to keep local files after uploading.
+        """
+        s3 = boto3.client("s3")
+
         # Extract date and time information from the input file name
         input_file_name = os.path.basename(self.gdas_data_path)
-        
-        date_start = input_file_name.find("date-")
+        date_match = re.search(r"date-(\d{8})(\d{2})", input_file_name)
 
-        # Check if "date-" is found in the input_file_name
-        if date_start != -1:
-            date_start += len("date-")  # Move to the end of "date-"
-            date = input_file_name[date_start:date_start + 8]  # Extract 8 characters as the date
-        
-            time_start = date_start + 8  # Move to the character after the date
-            time = input_file_name[time_start:time_start + 2]  # Extract 2 characters as the time
-
+        if date_match:
+            date = date_match.group(1)
+            time = date_match.group(2)
+        else:
+            print("Could not extract date and time from filename.")
+            return
 
         # Define S3 key paths for input and output files
-        input_s3_key = f'graphcastgfs.{date}/{time}/input/{self.gdas_data_path}'
-
-        # Upload input file to S3
+        input_s3_key = f"graphcastgfs.{date}/{time}/input/{input_file_name}"
         s3.upload_file(self.gdas_data_path, self.s3_bucket_name, input_s3_key)
-        
-        # Upload output files to S3
-        # Iterate over all files in the local directory and upload each one to S3
-        s3_prefix = f'graphcastgfs.{date}/{time}/forecasts_{self.num_pressure_levels}_levels'
-        
-        for root, dirs, files in os.walk(self.output_dir):
 
+        # Upload output files to S3
+        s3_prefix = (
+            f"graphcastgfs.{date}/{time}/forecasts_{self.num_pressure_levels}_levels"
+        )
+
+        for root, _, files in os.walk(self.output_dir):
             for file in files:
                 local_path = os.path.join(root, file)
                 relative_path = os.path.relpath(local_path, self.output_dir)
                 s3_path = os.path.join(s3_prefix, relative_path)
-            
-                # Upload the file
                 s3.upload_file(local_path, self.s3_bucket_name, s3_path)
 
         print("Upload to s3 bucket completed.")
 
-        # Delete local files if keep_data is False
         if not keep_data:
-            # Remove forecast data from the specified directory
-            print("Removing input and forecast data from the specified directory...")
+            print("Removing input and forecast data from the local directory...")
             try:
-                os.system(f"rm -rf {self.output_dir}")
-                #os.remove(self.gdas_data_path)
-                #print("Local input and output files deleted.")
-            except Exception as e:
-                print(f"Error removing input and forecast data: {str(e)}")
+                import shutil
 
+                shutil.rmtree(self.output_dir)
+            except Exception as e:
+                print(f"Error removing local files: {str(e)}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run GraphCast model.")
-    parser.add_argument("-i", "--input", help="input file path (including file name)", required=True)
-    parser.add_argument("-w", "--weights", help="parent directory of the graphcast params and stats", required=True)
-    parser.add_argument("-l", "--length", help="length of forecast (6-hourly), an integer number in range [1, 40]", required=True)
+    parser.add_argument(
+        "-i", "--input", help="input file path (including file name)", required=True
+    )
+    parser.add_argument(
+        "-w",
+        "--weights",
+        help="parent directory of the graphcast params and stats",
+        required=True,
+    )
+    parser.add_argument(
+        "-l",
+        "--length",
+        help="length of forecast (6-hourly), an integer number in range [1, 40]",
+        required=True,
+    )
     parser.add_argument("-o", "--output", help="output directory", default=None)
-    parser.add_argument("-p", "--pressure", help="number of pressure levels", default=13)
-    parser.add_argument("-m", "--method", help="using either grib2io or iris to convert nc to grib2", default="iris")
-    parser.add_argument("-u", "--upload", help="upload input data as well as forecasts to noaa s3 bucket (yes or no)", default = "no")
-    parser.add_argument("-k", "--keep", help="keep input and output after uploading to noaa s3 bucket (yes or no)", default = "no")
-    
+    parser.add_argument(
+        "-p", "--pressure", help="number of pressure levels", default=13
+    )
+    parser.add_argument(
+        "-m",
+        "--method",
+        help="using either grib2io or iris to convert nc to grib2",
+        default="iris",
+    )
+    parser.add_argument(
+        "-u",
+        "--upload",
+        help="upload input data as well as forecasts to noaa s3 bucket (yes or no)",
+        default="no",
+    )
+    parser.add_argument(
+        "-k",
+        "--keep",
+        help="keep input and output after uploading to noaa s3 bucket (yes or no)",
+        default="no",
+    )
+
     args = parser.parse_args()
-    runner = GraphCastModel(args.weights, args.input, args.output, int(args.pressure), int(args.length), args.method)
-    
+    runner = GraphCastModel(
+        args.weights,
+        args.input,
+        args.output,
+        int(args.pressure),
+        int(args.length),
+        args.method,
+    )
+
     runner.load_pretrained_model()
     runner.load_gdas_data()
     runner.extract_inputs_targets_forcings()
     runner.load_normalization_stats()
     runner.get_predictions()
-    
-    upload_data = args.upload.lower() == "yes"
-    keep_data = args.keep.lower() == "yes"
-    
-    if upload_data:
-        runner.upload_to_s3(keep_data)
+
+    upload_data_to_s3 = args.upload.lower() == "yes"
+    keep_local_data = args.keep.lower() == "yes"
+
+    if upload_data_to_s3:
+        runner.upload_to_s3(keep_local_data)
