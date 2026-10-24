@@ -11,10 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""A predictor that runs multiple graph neural networks on mesh data.
+"""GraphCast predictor architecture and task configuration.
 
-It learns to interpolate between the grid and the mesh nodes, with the loss
-and the rollouts ultimately computed at the grid level.
+The predictor runs graph neural networks on a mesh and maps state between the
+mesh and the regular latitude-longitude grid. Losses and autoregressive rollouts
+are computed on grid variables.
 
 It uses ideas similar to those in Keisler (2022):
 
@@ -134,7 +135,22 @@ STATIC_VARS = (
 
 @chex.dataclass(frozen=True, eq=True)
 class TaskConfig:
-  """Defines inputs and targets on which a model is trained and/or evaluated."""
+  """Describe variables, coordinates, and extra dimensions for a model task.
+
+  Attributes:
+    input_variables: Variables provided to the predictor, including historical
+      state, forcings, and static inputs.
+    target_variables: Variables produced by the predictor.
+    forcing_variables: Known future variables passed to the predictor during
+      rollout.
+    pressure_levels: Pressure coordinate in hPa for meteorological fields.
+    input_duration: Duration of the historical input window.
+    target_variable_dims: Optional per-target dimensions beyond batch, time,
+      latitude, and longitude. This supports targets such as hybrid-level
+      aerosols without treating their levels as pressure levels.
+    extra_dim_sizes: Optional sizes for named dimensions used by task inputs,
+      such as aerosol hybrid levels, soil layers, or land-cover classes.
+  """
   input_variables: tuple[str, ...]
   # Target variables which the model is expected to predict.
   target_variables: tuple[str, ...]
@@ -206,6 +222,15 @@ class ModelConfig:
 
 @chex.dataclass(frozen=True, eq=True)
 class CheckPoint:
+  """Bundle GraphCast parameters with the configuration needed to interpret them.
+
+  Attributes:
+    params: Learned model parameter tree.
+    model_config: Architecture configuration used to create the parameters.
+    task_config: Input and target schema used by the model.
+    description: Human-readable checkpoint description.
+    license: License text associated with the checkpoint.
+  """
   params: dict[str, Any]
   model_config: ModelConfig
   task_config: TaskConfig
@@ -364,6 +389,7 @@ class GraphCast(predictor_base.Predictor):
 
   @property
   def _finest_mesh(self):
+    """Return the highest-resolution mesh used by the processor."""
     return self._meshes[-1]
 
   def __call__(self,
@@ -372,6 +398,22 @@ class GraphCast(predictor_base.Predictor):
                forcings: xarray.Dataset,
                is_training: bool = False,
                ) -> xarray.Dataset:
+    """Run a forecast step from input history and future known forcings.
+
+    Args:
+      inputs: Historical model-state dataset with batch, time, grid, and any
+        variable-specific vertical dimensions.
+      targets_template: Dataset defining the target variables and output
+        coordinates. Values are used as a structural template, not as model
+        inputs.
+      forcings: Known future forcing variables aligned with forecast times.
+      is_training: Whether the predictor is being invoked in training mode.
+        Defaults to False.
+
+    Returns:
+      Dataset containing predictions in the variable and dimension structure
+      of ``targets_template``.
+    """
     self._maybe_init(inputs)
 
     # Convert all input data into flat vectors for each of the grid nodes.
@@ -405,6 +447,16 @@ class GraphCast(predictor_base.Predictor):
       targets: xarray.Dataset,
       forcings: xarray.Dataset,
       ) -> tuple[predictor_base.LossAndDiagnostics, xarray.Dataset]:
+    """Compute the standard weighted MSE and return the associated forecast.
+
+    Args:
+      inputs: Historical model-state dataset.
+      targets: Reference forecast dataset.
+      forcings: Known future forcing variables aligned with the targets.
+
+    Returns:
+      Pair of weighted loss diagnostics and predicted fields.
+    """
     # Forward pass.
     predictions = self(
         inputs, targets_template=targets, forcings=forcings, is_training=True)
@@ -433,6 +485,16 @@ class GraphCast(predictor_base.Predictor):
       targets: xarray.Dataset,
       forcings: xarray.Dataset,
       ) -> predictor_base.LossAndDiagnostics:
+    """Compute the standard GraphCast weighted-MSE training loss.
+
+    Args:
+      inputs: Historical model-state dataset.
+      targets: Reference forecast dataset.
+      forcings: Known future forcing variables aligned with the targets.
+
+    Returns:
+      Loss value and diagnostics returned by ``loss_and_predictions``.
+    """
     loss, _ = self.loss_and_predictions(inputs, targets, forcings)
     return loss  # pytype: disable=bad-return-type  # jax-ndarray
 
@@ -795,6 +857,15 @@ class GraphCast(predictor_base.Predictor):
 
 
 def _add_batch_second_axis(data, batch_size):
+  """Broadcast a two-axis feature matrix across a batch axis.
+
+  Args:
+    data: Array shaped ``(leading_dim, trailing_dim)``.
+    batch_size: Number of examples in the batch.
+
+  Returns:
+    Array shaped ``(leading_dim, batch_size, trailing_dim)``.
+  """
   # data [leading_dim, trailing_dim]
   assert data.ndim == 2
   ones = jnp.ones([batch_size, 1], dtype=data.dtype)
@@ -802,6 +873,14 @@ def _add_batch_second_axis(data, batch_size):
 
 
 def _get_max_edge_distance(mesh):
+  """Return the length of the longest edge in a triangular mesh.
+
+  Args:
+    mesh: Icosahedral mesh with vertex coordinates and triangular faces.
+
+  Returns:
+    Maximum Euclidean distance between mesh vertices joined by an edge.
+  """
   senders, receivers = icosahedral_mesh.faces_to_edges(mesh.faces)
   edge_distances = np.linalg.norm(
       mesh.vertices[senders] - mesh.vertices[receivers], axis=-1)

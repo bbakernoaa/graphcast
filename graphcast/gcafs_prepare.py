@@ -1,8 +1,10 @@
-"""Explicit GRIB selectors and conservative regular-grid preparation for GCAFS.
+"""Prepare grib2io source data for GCAFS model training.
 
-Selectors must include species, size and wavelength keys where applicable.
-Use inventory() to discover the native grib2io attributes in a source file; never
-identify an aerosol by its shared GRIB short name alone.
+The module provides strict GRIB message selection, spherical area-conservative
+regridding, ancillary geometry construction, and streaming Zarr output. Selectors
+must distinguish aerosol species, size bins, wavelength, and forecast metadata
+where those keys apply. Use :func:`inventory` to inspect a source file before
+building a manifest; a shared GRIB short name is not a unique aerosol identity.
 """
 import json
 from pathlib import Path
@@ -27,10 +29,21 @@ INVENTORY_KEYS = ('shortName', 'fullName', 'units', 'typeOfFirstFixedSurface',
 
 
 def gefs_chemistry_fields(root):
-  """Selectors verified against the 2026-10-23 NOAA chemistry inventories/GRIB.
+  """Return verified NOAA GEFS chemistry selectors for a local path template.
 
-  root is a local path template, for example /data/{date}/{hour}. These select
-  chemistry only; callers still supply meteorology, surface drivers and geometry.
+  Args:
+    root: Root path template containing ``{date}`` and ``{hour}`` fields, for
+      example ``/data/{date}/{hour}``.
+
+  Returns:
+    Mapping from each GCAFS aerosol or AOD variable to its source path template,
+    exact GRIB selector, source units, output units, and vertical dimension
+    metadata.
+
+  Notes:
+    Selectors were checked against NOAA chemistry inventories and GRIB files on
+    2026-10-23. They cover chemistry only; callers must provide meteorology,
+    surface drivers, and mass geometry separately.
   """
   path = root + '/chem/pgrb2ap5/gefs.chem.t{hour}z.a3d_0p50.f{lead:03d}.grib2'
   identities = []
@@ -59,7 +72,17 @@ def gefs_chemistry_fields(root):
 
 
 def _metadata(message, keys):
-  """JSON-friendly values of native grib2io attributes and table descriptors."""
+  """Read selected grib2io metadata as JSON-compatible Python values.
+
+  Args:
+    message: Open grib2io message.
+    keys: Attribute names to retrieve from the message.
+
+  Returns:
+    Dictionary of available metadata. Datetimes become ISO strings, timedeltas
+    become forecast hours, NumPy scalars become Python scalars, and absent
+    attributes are omitted.
+  """
   import datetime
   result = {}
   for key in keys:
@@ -79,6 +102,14 @@ def _metadata(message, keys):
 
 
 def inventory(path):
+  """Yield selector-relevant metadata for every message in a GRIB2 file.
+
+  Args:
+    path: Path to a local GRIB2 file readable by grib2io.
+
+  Yields:
+    JSON-compatible metadata dictionaries for each message in file order.
+  """
   import grib2io
   with grib2io.open(path, save_index=False, use_index=False) as stream:
     for message in stream:
@@ -86,6 +117,20 @@ def inventory(path):
 
 
 def _axis_bounds(centers, latitude=False):
+  """Infer cell edges from increasing, regularly spaced grid centers.
+
+  Args:
+    centers: One-dimensional center coordinates in degrees.
+    latitude: Whether coordinates are latitudes, in which case inferred edges
+      are clipped at the poles. Defaults to False.
+
+  Returns:
+    One-dimensional array of cell boundaries.
+
+  Raises:
+    ValueError: If fewer than two centers are supplied, spacing is irregular,
+      or the centers do not cover the complete latitude or longitude domain.
+  """
   centers = np.asarray(centers, dtype=float)
   if len(centers) < 2 or np.any(np.diff(centers) <= 0):
     raise ValueError('Need increasing regular global coordinates')
@@ -103,6 +148,23 @@ def _axis_bounds(centers, latitude=False):
 
 
 def _overlap_weights(source, target, latitude=False):
+  """Compute the fraction of each target cell covered by source cells.
+
+  Latitude overlaps are measured in sine-latitude space, which is proportional
+  to spherical area. Longitude overlaps account for periodic wraparound.
+
+  Args:
+    source: Increasing source-grid cell centers in degrees.
+    target: Increasing target-grid cell centers in degrees.
+    latitude: Whether the coordinates are latitudes. Defaults to False.
+
+  Returns:
+    Matrix whose rows correspond to target cells and columns to source cells.
+
+  Raises:
+    ValueError: If the grids are invalid or source cells do not cover all target
+      cells.
+  """
   source = _axis_bounds(source, latitude)
   target = _axis_bounds(target, latitude)
   if latitude:
@@ -118,7 +180,22 @@ def _overlap_weights(source, target, latitude=False):
 
 
 def regrid_mean(field, lat, lon):
-  """Spherical area-average; preserves column integral and category fractions."""
+  """Area-average a field onto a regular global grid conservatively.
+
+  Args:
+    field: xarray field with ``lat`` and ``lon`` dimensions and regular source
+      coordinates. Other dimensions are preserved.
+    lat: Increasing target latitude centers.
+    lon: Increasing target longitude centers in degrees east.
+
+  Returns:
+    Field on the target grid with original attributes and dimension order. The
+    spherical area integral is preserved for extensive totals and category
+    fractions remain area weighted.
+
+  Raises:
+    ValueError: If either source or target grid is not regular and global.
+  """
   field = field.sortby('lat').assign_coords(lon=field.lon % 360).sortby('lon')
   if np.array_equal(field.lat, lat) and np.array_equal(field.lon, lon):
     return field
@@ -133,6 +210,16 @@ def regrid_mean(field, lat, lon):
 
 
 def cell_areas(lat, lon):
+  """Calculate spherical grid-cell areas for a regular latitude-longitude grid.
+
+  Args:
+    lat: Increasing latitude cell centers in degrees.
+    lon: Increasing longitude cell centers in degrees.
+
+  Returns:
+    DataArray of cell areas in square meters with ``lat`` and ``lon``
+    dimensions.
+  """
   phi = np.sin(np.deg2rad(_axis_bounds(lat, True)))
   lam = np.deg2rad(_axis_bounds(lon))
   return xr.DataArray(6371000.0**2 * np.diff(phi)[:, None]*np.diff(lam)[None, :],
@@ -140,13 +227,47 @@ def cell_areas(lat, lon):
 
 
 def _check_geometry_order(geometry, aerosol_levels):
+  """Ensure derived geometry layers align with the aerosol archive levels.
+
+  Args:
+    geometry: Geometry dataset with a ``hybrid`` coordinate.
+    aerosol_levels: Coordinate values defining the archive's aerosol layer
+      order.
+
+  Returns:
+    ``geometry`` unchanged when the two orders match.
+
+  Raises:
+    ValueError: If geometry layers would be associated with different aerosol
+      levels.
+  """
   if not np.array_equal(geometry.hybrid.values, aerosol_levels.values):
     raise ValueError('Hybrid interface order does not match the aerosol level coordinates')
   return geometry
 
 
 def read_fields(path, specifications, initialization, lead, allow_missing=False):
-  """Read a file once and reject ambiguous selectors, units, or forecast cycles."""
+  """Decode selected fields from a GRIB2 file using exact message metadata.
+
+  Args:
+    path: Local GRIB2 file path.
+    specifications: Mapping of output variable names to selector dictionaries.
+      Each selector must include a ``filter`` plus expected source and output
+      units; ``dimension`` and scaling options are optional.
+    initialization: Expected forecast reference time.
+    lead: Expected forecast lead in hours.
+    allow_missing: If True, omit selectors with no matching message. Defaults
+      to False.
+
+  Returns:
+    Dictionary mapping requested variable names to decoded xarray DataArrays.
+    Vertically indexed fields are sorted by their level coordinate.
+
+  Raises:
+    ValueError: If a selected message has the wrong cycle, lead, accumulation,
+      grid layout, or units, or if selectors produce missing or ambiguous
+      levels.
+  """
   import datetime
   import grib2io
   matches = {name: [] for name in specifications}
@@ -179,7 +300,9 @@ def read_fields(path, specifications, initialization, lead, allow_missing=False)
         if spec.get('dimension') == 'level' and spec.get('level_key', 'valueOfFirstFixedSurface') == 'valueOfFirstFixedSurface':
           if _metadata(message, ('typeOfFirstFixedSurface',))['typeOfFirstFixedSurface'] != 100:
             raise ValueError('Meteorological level must be an isobaric surface')
-          level /= 100  # Native GRIB pressure is Pa; the task coordinate is hPa.
+          # GRIB encodes pressure in Pa, while GraphCast pressure coordinates
+          # use hPa; convert before matching task levels.
+          level /= 100
         matches[name].append((level, field))
   result = {}
   for name, fields in matches.items():
@@ -202,14 +325,39 @@ def read_fields(path, specifications, initialization, lead, allow_missing=False)
 
 
 def prepare(manifest, output):
-  """Stage one lead at a time on disk, then write a lazily assembled dataset."""
+  """Prepare a manifest's forecasts and ancillary inputs into a Zarr dataset.
+
+  Args:
+    manifest: Mapping describing task dimensions, source field selectors,
+      initialization cycles, leads, ancillary inputs, and output resolution.
+    output: Destination Zarr directory.
+
+  Raises:
+    ValueError: If the manifest or decoded data violate the preparation
+      contract.
+
+  Notes:
+    Per-cycle temporary stores limit memory use while the output is assembled.
+    Temporary staging data are removed when preparation finishes or fails.
+  """
   Path(output).parent.mkdir(parents=True, exist_ok=True)
   with tempfile.TemporaryDirectory(prefix='gcafs-prepare-', dir=Path(output).parent) as directory:
     _prepare(manifest, output, Path(directory))
 
 
 def _prepare(manifest, output, staging):
-  """Manifest supplies exact selectors and local GRIB paths, without guessing."""
+  """Run the staged preparation pipeline using an existing scratch directory.
+
+  Args:
+    manifest: Fully specified preparation manifest. GRIB fields are selected
+      only through explicit metadata filters.
+    output: Destination Zarr directory.
+    staging: Existing directory for intermediate per-cycle Zarr stores.
+
+  Raises:
+    ValueError: If the manifest, source messages, ancillary data, geometry, or
+      final dataset fail validation.
+  """
   task = gcafs.make_task(**manifest['task'])
   resolution = manifest.get('resolution', 0.5)
   if resolution <= 0 or resolution > 180 or not np.isclose(180/resolution, round(180/resolution)):
@@ -260,23 +408,25 @@ def _prepare(manifest, output, staging):
           value = value.sel(level=list(task.pressure_levels))
         fields[name] = value
       fields = {name: regrid_mean(field, lat, lon) for name, field in fields.items()}
-      # Shared nonspatial axes must agree; xarray's outer join would hide gaps.
+      # Exact joins reject missing or conflicting level coordinates; an outer
+      # join would silently create NaNs that are hard to trace to source files.
       frame = xr.merge([xr.Dataset({n: f}) for n, f in fields.items()], join='exact')
       valid = initialization + np.timedelta64(int(lead), 'h')
       month = int(np.datetime_as_string(valid, unit='D')[5:7])
       for name in gcafs.SEASONAL:
         frame[name] = regrid_mean(ancillary[name].sel(month=month, drop=True), lat, lon)
       frame = frame.expand_dims(init=[initialization], lead=[np.timedelta64(int(lead), 'h')])
-      # A single zero lead otherwise gets encoded as integer days, truncating
-      # later 3-hour appends. Set stable CF units before the first write.
+      # Zarr appends must retain sub-day lead precision. Explicit CF units keep
+      # the first lead (often zero) from forcing later leads into integer days.
       frame.lead.encoding.update(units='hours', dtype='int64')
       frame.init.encoding.update(units='hours since 1970-01-01', dtype='int64')
       frame.to_zarr(store, mode='w' if lead_index == 0 else 'a',
                     append_dim=None if lead_index == 0 else 'lead', consolidated=False)
     cycles.append(xr.open_zarr(store, consolidated=False))
   dataset = xr.merge([xr.concat(cycles, dim='init', join='exact'), static], join='exact')
-  # Geometry can be supplied explicitly as cell_volume/layer_air_mass, or built
-  # from documented hybrid coefficients and optional model-level air density.
+  # Prefer documented hybrid coefficients when available; they provide time-
+  # varying layer mass from surface pressure and optionally cell volume from
+  # model-level air density. Explicit geometry may instead arrive in the fields.
   if 'hybrid_a' in ancillary and 'hybrid_b' in ancillary:
     if ancillary.hybrid_a.attrs.get('units') != 'Pa' or ancillary.hybrid_b.attrs.get('units') != '1':
       raise ValueError('Hybrid coefficients require A in Pa and B dimensionless')
@@ -301,6 +451,7 @@ def _prepare(manifest, output, staging):
 
 
 def main():
+  """Run the GRIB inventory, selector-printing, or Zarr preparation CLI."""
   import argparse
   parser = argparse.ArgumentParser(description=__doc__)
   group = parser.add_mutually_exclusive_group(required=True)

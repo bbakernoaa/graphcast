@@ -1,4 +1,8 @@
-"""GCAFS physical losses, cycle safety, graph rollout, and resume acceptance tests."""
+"""Acceptance tests for GCAFS data, physics, GRIB decoding, and training.
+
+Synthetic fixtures keep the tests independent of operational archives while
+exercising the same coordinates, metadata, and execution paths as the pipeline.
+"""
 import dataclasses
 import io
 import json
@@ -14,6 +18,11 @@ from graphcast import gcafs_prepare, gcafs_training, graphcast, xarray_jax
 
 
 def fixture_data():
+  """Create a small complete forecast dataset and matching GCAFS task.
+
+  Returns:
+    Tuple of the synthetic xarray dataset and its task configuration.
+  """
   task = gcafs.make_task(2, soil_layers=2, hybrid_levels=2, pressure_levels=(500, 850))
   coords = dict(init=np.array(['2020-01-31T18', '2020-02-01T00'], dtype='datetime64[ns]'),
                 lead=np.arange(5)*np.timedelta64(3, 'h'), lat=[-60., 0., 60.], lon=[0., 90., 180., 270.],
@@ -48,10 +57,17 @@ def fixture_data():
 
 
 def test_cycle_sampling_mixed_axes_and_statistics():
+  """Check sampling preserves static maps and distinct vertical dimensions."""
   ds, task = fixture_data()
   gcafs_data.validate_dataset(ds, task)
   stats = gcafs_data.normalization_statistics(ds.isel(init=[0]), task)
   assert set(stats[3]) == set(gcafs.AEROSOLS)
+  assert set(stats[4]) == set((*gcafs.AEROSOLS, gcafs.AOD))
+  assert bool((stats[4].dust_1 > 0).all())
+  # Model residual scales are dimensionless log-space values; objective scales
+  # remain in the physical concentration units.
+  assert float(stats[2].dust_1.mean()) > 1e-3
+  assert float(stats[5].dust_1.mean()) < 1e-8
   sampler = gcafs_data.CycleSampler(ds, task, steps=2, batch_size=2)
   inputs, targets, forcings, geometry = sampler.sample([0, 2])
   assert inputs.sizes['time'] == 2 and targets.sizes['time'] == 2
@@ -65,8 +81,13 @@ def test_cycle_sampling_mixed_axes_and_statistics():
     gcafs_data.CycleSampler(ds, task, steps=4)
 
 
-@pytest.mark.parametrize('bad', ['missing', 'nan', 'units', 'fractions', 'geometry', 'time'])
+@pytest.mark.parametrize('bad', ['missing', 'nan', 'units', 'fractions', 'geometry', 'time', 'negative'])
 def test_invalid_data_fail_closed(bad):
+  """Verify malformed prepared inputs are rejected rather than repaired.
+
+  Args:
+    bad: Name of the fixture defect to inject.
+  """
   ds, task = fixture_data()
   if bad == 'missing':
     ds = ds.drop_vars('soil_moisture')
@@ -80,11 +101,14 @@ def test_invalid_data_fail_closed(bad):
     ds.layer_air_mass[:] = -1
   elif bad == 'time':
     ds = ds.assign_coords(lead=np.arange(5)*np.timedelta64(6, 'h'))
+  elif bad == 'negative':
+    ds['dust_1'][:] = -1e-9
   with pytest.raises((ValueError, KeyError)):
     gcafs_data.validate_dataset(ds, task)
 
 
 def test_physical_integrals_and_units():
+  """Check aerosol mass integration for mixing-ratio and density units."""
   coords = dict(batch=[0], time=[0,1], hybrid=[1,2], lat=[-60,0,60], lon=[0,90,180,270])
   field = xr.DataArray(np.ones((1,2,2,3,4)), dims=tuple(coords), coords=coords, attrs={'units':'kg kg-1'})
   geom = xr.Dataset({'layer_air_mass': xr.ones_like(field)*2, 'cell_volume': xr.ones_like(field)*4})
@@ -95,7 +119,75 @@ def test_physical_integrals_and_units():
   np.testing.assert_allclose(gcafs_losses.physical_mass(field, gcafs_losses.mass_measure(field, geom)), [[96e-9,96e-9]])
 
 
+def test_log1p_encoding_decoding_is_nonnegative_and_differentiable():
+  """Ensure log1p encoding and decoding stay nonnegative and differentiable.
+
+  The wrapper must encode physical inputs, decode positive aerosol and AOD
+  outputs, and leave unrelated meteorological outputs unchanged.
+  """
+  class FixedPredictor:
+    """Record model inputs and return a template as a deterministic prediction."""
+    def __call__(self, inputs, targets_template, forcings, **kwargs):
+      """Record log-space inputs and return log-space test predictions."""
+      self.inputs = inputs
+      return targets_template
+
+  coordinates = dict(batch=[0], time=[np.timedelta64(3, 'h')], hybrid=[1],
+                     lat=[0.], lon=[0.])
+  dust = xarray_jax.DataArray(
+      jnp.full((1,1,1,1,1), -1e-9), dims=('batch','time','hybrid','lat','lon'),
+      coords=coordinates, name='dust_1', attrs={'units':'kg kg-1'})
+  aod = xarray_jax.DataArray(
+      jnp.full((1,1,1,1), -0.2), dims=('batch','time','lat','lon'),
+      coords={k:v for k,v in coordinates.items() if k != 'hybrid'},
+      name=gcafs.AOD, attrs={'units':'1'})
+  temperature = xarray_jax.DataArray(
+      jnp.full((1,1,1,1), -5.), dims=('batch','time','lat','lon'),
+      coords={k:v for k,v in coordinates.items() if k != 'hybrid'},
+      name='2m_temperature', attrs={'units':'K'})
+  template = xarray_jax.Dataset(
+      {'dust_1': dust, gcafs.AOD: aod, '2m_temperature': temperature})
+  scales = xr.Dataset({
+      'dust_1': xr.DataArray([1e-8], dims=('hybrid',), coords={'hybrid':[1]}),
+      gcafs.AOD: xr.DataArray(1.),
+  })
+  log_scales = xr.Dataset({'dust_1': xr.DataArray([0.5], dims=('hybrid',),
+                                                   coords={'hybrid':[1]}),
+                           gcafs.AOD: xr.DataArray(0.5)})
+  model = FixedPredictor()
+  transformed = gcafs_training.Log1pConcentrations(model, scales, log_scales)
+
+  physical_inputs = xarray_jax.Dataset({'dust_1': dust*0 + 1e-8})
+  transformed(physical_inputs, template, xr.Dataset())
+  # Inputs are log1p encoded using the corresponding reference concentration.
+  encoded = model.inputs.dust_1
+  np.testing.assert_allclose(encoded, np.log(2), rtol=1e-6)
+
+  def predict_dust(value):
+    """Decode one scalar log concentration through the output wrapper."""
+    field = xarray_jax.DataArray(
+        value.reshape((1,1,1,1,1)), coords=coordinates,
+        dims=('batch','time','hybrid','lat','lon'), name='dust_1',
+        attrs={'units':'kg kg-1'})
+    outputs = xarray_jax.Dataset({'dust_1': field, gcafs.AOD: aod,
+                                  '2m_temperature': temperature})
+    result = transformed(xr.Dataset(), outputs, xr.Dataset())
+    return gcafs_losses.array(result.dust_1).sum()
+
+  result = transformed(xr.Dataset(), template, xr.Dataset())
+  assert bool((result.dust_1 >= 0).all())
+  assert bool((result[gcafs.AOD] >= 0).all())
+  np.testing.assert_array_equal(result['2m_temperature'], temperature)
+  gradient = jax.grad(predict_dust)(jnp.float32(-1e-9))
+  assert np.isfinite(gradient) and gradient > 0
+
+
 def loss_fixture():
+  """Create statistics and one model-ready batch for loss tests.
+
+  Returns:
+    Tuple containing the source dataset, task, statistics, and sampled batch.
+  """
   ds, task = fixture_data()
   stats = gcafs_data.normalization_statistics(ds, task)
   batch = gcafs_data.CycleSampler(ds, task, steps=2).sample([0])
@@ -103,13 +195,15 @@ def loss_fixture():
 
 
 def test_losses_zero_mass_perturbation_and_gradients():
+  """Check zero-error behavior, differentiability, and mass penalty weighting."""
   _, _, stats, (_, targets, _, geometry) = loss_fixture()
   def evaluate(factor, config=gcafs_losses.LossConfig()):
+    """Scale one predicted aerosol field and evaluate the objective."""
     predictions = targets.copy()
     predictions['dust_1'] = xarray_jax.DataArray(
         gcafs_losses.array(targets.dust_1)*factor, dims=targets.dust_1.dims,
         coords=targets.dust_1.coords, attrs=targets.dust_1.attrs)
-    return gcafs_losses.objective(predictions, targets, geometry, stats[2], stats[3], jnp.zeros(3), config)
+    return gcafs_losses.objective(predictions, targets, geometry, stats[5], stats[3], jnp.zeros(3), config)
   value, diag = evaluate(1.)
   assert float(value) == 0
   assert float(diag['loss/mass']) == 0
@@ -119,12 +213,13 @@ def test_losses_zero_mass_perturbation_and_gradients():
   p = targets.copy()
   p['dust_1'] = targets.dust_1*2
   p.dust_1.attrs = targets.dust_1.attrs
-  low, _ = gcafs_losses.objective(p, targets, geometry, stats[2], stats[3], jnp.full(3,10.), gcafs_losses.LossConfig(mass_weight=0))
-  high, diag = gcafs_losses.objective(p, targets, geometry, stats[2], stats[3], jnp.full(3,10.))
+  low, _ = gcafs_losses.objective(p, targets, geometry, stats[5], stats[3], jnp.full(3,10.), gcafs_losses.LossConfig(mass_weight=0))
+  high, diag = gcafs_losses.objective(p, targets, geometry, stats[5], stats[3], jnp.full(3,10.))
   np.testing.assert_allclose(high-low, 0.1*diag['loss/mass'], rtol=1e-4, atol=1e-6)
 
 
 def test_sinkhorn_geographic_displacement_empty_and_negative():
+  """Check spatial divergence responds to displacement and handles empty fields."""
   _, _, _, (_, target, _, geometry) = loss_fixture()
   field = target.dust_1.transpose('batch','time','hybrid','lat','lon').copy()
   field[:] = 0
@@ -138,6 +233,7 @@ def test_sinkhorn_geographic_displacement_empty_and_negative():
   assert float(shifted) > 0.5
   assert float(gcafs_losses.spatial_divergence(field*0, field, measure, 1., config)) == 0
   def differentiable_shift(fraction):
+    """Interpolate between original and displaced predictions for gradients."""
     pred = xarray_jax.DataArray(
         (1-fraction)*gcafs_losses.array(field)+fraction*gcafs_losses.array(moved),
         dims=field.dims, coords=field.coords)
@@ -149,6 +245,7 @@ def test_sinkhorn_geographic_displacement_empty_and_negative():
 
 
 def test_area_conservative_regrid_and_hybrid_geometry():
+  """Verify spherical regridding conserves area integral and layer mass."""
   lat, lon = np.arange(-90,91,30.), np.arange(0,360,30.)
   values = np.arange(len(lat)*len(lon)).reshape(len(lat),len(lon)) + 1.
   source = xr.DataArray(values, dims=('lat','lon'), coords={'lat':lat,'lon':lon}, attrs={'units':'1'})
@@ -168,6 +265,7 @@ def test_area_conservative_regrid_and_hybrid_geometry():
 
 
 def test_legacy_task_checkpoint_and_extraction():
+  """Ensure old task archives and ordinary GraphCast extraction still work."""
   stream = io.BytesIO()
   checkpoint.dump(stream, graphcast.TASK_13)
   stream.seek(0)
@@ -177,6 +275,7 @@ def test_legacy_task_checkpoint_and_extraction():
   old = io.BytesIO()
   @dataclasses.dataclass
   class OldTask:
+    """Minimal pre-extension task schema used to test old checkpoints."""
     input_variables: tuple[str,...]
     target_variables: tuple[str,...]
     forcing_variables: tuple[str,...]
@@ -193,6 +292,11 @@ def test_legacy_task_checkpoint_and_extraction():
 
 
 def test_real_graph_training_rollout_and_checkpoint_resume(tmp_path):
+  """Exercise model initialization, update, forecasting, and exact resume.
+
+  Args:
+    tmp_path: Pytest temporary directory used for the checkpoint file.
+  """
   ds, task, stats, batch = loss_fixture()
   model = graphcast.ModelConfig(resolution=90, mesh_size=0, latent_size=8,
                                gnn_msg_steps=1, hidden_layers=1,
@@ -214,9 +318,12 @@ def test_real_graph_training_rollout_and_checkpoint_resume(tmp_path):
   trainer.restore(path, sampler)
   np.testing.assert_array_equal(sampler.generate()[1].dust_1, expected_sample)
   class TwoIdenticalRanks:
+    """MPI stand-in that returns the same gradient from two ranks."""
     def Get_size(self):
+      """Return the simulated communicator size."""
       return 2
     def Allreduce(self, source, destination):
+      """Simulate sum reduction when both ranks supply the same array."""
       destination[...] = source*2
   restored_diag = trainer.train_step(batch, comm=TwoIdenticalRanks())
   np.testing.assert_allclose(restored_diag['loss/total'], expected_diag['loss/total'], rtol=1e-6)
@@ -226,6 +333,8 @@ def test_real_graph_training_rollout_and_checkpoint_resume(tmp_path):
   assert np.isfinite(trainer.evaluate(batch)['loss/total'])
   forecasts = trainer.predict(*batch[:3])
   assert forecasts.dust_1.sizes['time'] == 2
+  assert bool((forecasts.dust_1 >= 0).all())
+  assert bool((forecasts[gcafs.AOD] >= 0).all())
   assert forecasts.dust_1.attrs['units'] == 'kg kg-1'
   assert gcafs.AOD in forecasts and 'hybrid' not in forecasts[gcafs.AOD].dims
   trainer.metadata = dict(metadata, ancillary_version='incompatible')
@@ -234,6 +343,13 @@ def test_real_graph_training_rollout_and_checkpoint_resume(tmp_path):
 
 
 def write_grib(path, levels=(1,2), surface_type=105):
+  """Write a tiny GRIB2 file with controllable levels and surface type.
+
+  Args:
+    path: Destination path for the generated GRIB2 fixture.
+    levels: First fixed-surface values to encode in each message.
+    surface_type: GRIB fixed-surface type to encode. Defaults to hybrid level.
+  """
   import datetime
   import grib2io
   with grib2io.open(path, mode='w', save_index=False, use_index=False) as stream:
@@ -259,6 +375,11 @@ def write_grib(path, levels=(1,2), surface_type=105):
 
 
 def test_grib_decoder_species_units_and_cycle_validation(tmp_path):
+  """Check exact aerosol selection, unit validation, and forecast-cycle checks.
+
+  Args:
+    tmp_path: Pytest temporary directory for the GRIB2 fixture.
+  """
   path = tmp_path/'chem.grib2'
   write_grib(path)
   specs = gcafs_prepare.gefs_chemistry_fields('/unused')
@@ -280,6 +401,11 @@ def test_grib_decoder_species_units_and_cycle_validation(tmp_path):
 
 
 def test_grib2io_inventory_and_pressure_coordinate(tmp_path):
+  """Check inventory serialization and conversion of pressure levels to hPa.
+
+  Args:
+    tmp_path: Pytest temporary directory for the GRIB2 fixture.
+  """
   path = tmp_path/'pressure.grib2'
   write_grib(path, levels=(500,850), surface_type=100)
   rows = list(gcafs_prepare.inventory(path))
@@ -296,6 +422,13 @@ def test_grib2io_inventory_and_pressure_coordinate(tmp_path):
 
 
 def test_cli_zarr_training_and_resume(tmp_path, monkeypatch, capsys):
+  """Exercise the command-line training flow, validation, and resume path.
+
+  Args:
+    tmp_path: Pytest temporary directory for synthetic data and outputs.
+    monkeypatch: Pytest fixture for replacing configuration-dependent behavior.
+    capsys: Pytest fixture for capturing command output.
+  """
   import yaml
   import train_gcafs
   ds, _ = fixture_data()
@@ -321,6 +454,12 @@ def test_cli_zarr_training_and_resume(tmp_path, monkeypatch, capsys):
 
 
 def test_streaming_preparation_seasonality_and_geometry(tmp_path, monkeypatch):
+  """Check staged preparation aligns seasonality and derived geometry.
+
+  Args:
+    tmp_path: Pytest temporary directory for input and output stores.
+    monkeypatch: Pytest fixture for substituting deterministic GRIB decoding.
+  """
   ds, task = fixture_data()
   ancillary = ds[list(gcafs.static_variables(task))].copy()
   ancillary['leaf_area_index'] = xr.concat(
@@ -332,6 +471,7 @@ def test_streaming_preparation_seasonality_and_geometry(tmp_path, monkeypatch):
   source_names = set(task.input_variables) - set(gcafs.static_variables(task)) - set(gcafs.SEASONAL) - set(graphcast.GENERATED_FORCING_VARS)
   source_names.add('layer_air_mass')
   def read(path, specs, initialization, lead, allow_missing=False):
+    """Return deterministic fields for one synthetic cycle and forecast lead."""
     frame = ds.sel(init=initialization, lead=np.timedelta64(lead,'h'), drop=True)
     return {n: frame[n] for n in specs}
   monkeypatch.setattr(gcafs_prepare, 'read_fields', read)

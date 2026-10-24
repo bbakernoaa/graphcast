@@ -1,4 +1,9 @@
-"""Differentiable physical-unit GCAFS losses, independent of model wrappers."""
+"""Differentiable losses and physical diagnostics for GCAFS forecasting.
+
+The objective combines latitude-weighted field errors, aerosol burden
+constraints, and an optional geographic transport penalty. It is kept
+independent of the model and optimizer so it can be tested and reused directly.
+"""
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -12,6 +17,23 @@ from graphcast import gcafs, losses, xarray_jax
 
 @dataclass(frozen=True)
 class LossConfig:
+  """Numerical settings and relative weights for the GCAFS objective.
+
+  Attributes:
+    mass_weight: Weight for the independently scaled aerosol mass error.
+    huber_delta: Transition point between quadratic and linear concentration
+      error in units of the normalized concentration residual.
+    sinkhorn_weight: Weight for the optional spatial distribution divergence.
+      Set to zero to disable transport calculations.
+    sinkhorn_epsilon: Entropic regularization scale in radians of great-circle
+      distance.
+    sinkhorn_iterations: Number of Sinkhorn dual updates.
+    sinkhorn_grid_degrees: Spacing of the conservative coarse grid used by the
+      spatial divergence.
+    empty_mass_fraction: Relative threshold below which a column burden is
+      treated as empty for the transport comparison.
+    log_variance_bound: Smooth bound applied to learned task log variances.
+  """
   mass_weight: float = 0.1
   huber_delta: float = 1.0
   sinkhorn_weight: float = 0.0
@@ -22,6 +44,12 @@ class LossConfig:
   log_variance_bound: float = 5.0
 
   def __post_init__(self):
+    """Reject invalid loss weights, scales, and coarse-grid spacing.
+
+    Raises:
+      ValueError: If a weight is negative, a scale or iteration count is
+        nonpositive, or the angular grid spacing does not divide 180 degrees.
+    """
     if self.mass_weight < 0 or self.sinkhorn_weight < 0:
       raise ValueError("Loss weights must be nonnegative")
     if min(self.huber_delta, self.sinkhorn_epsilon, self.empty_mass_fraction,
@@ -32,11 +60,35 @@ class LossConfig:
 
 
 def array(value):
+  """Convert xarray or array-like data to the float32 JAX loss dtype.
+
+  Args:
+    value: Array-like value or xarray object whose data can be unwrapped.
+
+  Returns:
+    A float32 JAX array with the input values.
+  """
   return jnp.asarray(xarray_jax.unwrap_data(value)).astype(jnp.float32)
 
 
 def mass_measure(variable, geometry, units=None):
-  """Return kg of aerosol per unit field value. Geometry already includes area."""
+  """Select the geometry factor that converts concentration to aerosol mass.
+
+  Args:
+    variable: Aerosol field. Its ``units`` attribute is used unless explicitly
+      overridden.
+    geometry: Dataset containing layer air mass and/or cell volume. Geometry
+      must already account for horizontal cell area.
+    units: Optional explicit units string for ``variable``.
+
+  Returns:
+    Air mass in kg per cell for mass-mixing-ratio units, or cell volume (with a
+    1e-9 conversion factor for microgram concentration) for volumetric units.
+
+  Raises:
+    ValueError: If the units are not one of the supported mixing-ratio or
+      concentration forms.
+  """
   units = units if units is not None else variable.attrs.get("units", "")
   if units in ("kg kg-1", "kg/kg"):
     return geometry["layer_air_mass"]
@@ -48,7 +100,16 @@ def mass_measure(variable, geometry, units=None):
 
 
 def physical_mass(field, measure):
-  """Integrate every level and horizontal cell, preserving batch and lead."""
+  """Integrate aerosol burden over hybrid levels and horizontal grid cells.
+
+  Args:
+    field: Aerosol concentration with ``batch``, ``time``, ``hybrid``, ``lat``,
+      and ``lon`` dimensions.
+    measure: Broadcastable geometry factor converting field values to kg.
+
+  Returns:
+    JAX array of total aerosol mass in kg for each batch and forecast time.
+  """
   dims = ("batch", "time", "hybrid", "lat", "lon")
   values = array(field.transpose(*dims))
   weights = array(measure.broadcast_like(field).transpose(*dims))
@@ -57,6 +118,18 @@ def physical_mass(field, measure):
 
 @lru_cache(maxsize=8)
 def _coarse_grid(latitudes, longitudes, spacing):
+  """Build conservative regridding weights and spherical transport costs.
+
+  Args:
+    latitudes: Increasing source-grid latitude centers in degrees.
+    longitudes: Increasing source-grid longitude centers in degrees.
+    spacing: Coarse target-grid spacing in degrees.
+
+  Returns:
+    Tuple ``(latitude_weights, longitude_weights, costs)``. The first two
+    arrays redistribute extensive cell mass; ``costs`` contains pairwise
+    great-circle distances in radians between coarse-grid cell centers.
+  """
   # Share the offline regridder's spherical cell boundaries. Here the weights
   # redistribute extensive cell mass, rather than averaging intensive fields.
   from graphcast.gcafs_prepare import _overlap_weights, _axis_bounds
@@ -78,10 +151,23 @@ def _coarse_grid(latitudes, longitudes, spacing):
 
 
 def _transport_cost(a, b, cost, epsilon, iterations):
+  """Evaluate entropically regularized transport between two distributions.
+
+  Args:
+    a: Nonnegative source probability vector.
+    b: Nonnegative target probability vector with the same total mass as ``a``.
+    cost: Pairwise transport cost matrix in radians.
+    epsilon: Entropic regularization scale in radians.
+    iterations: Number of alternating Sinkhorn updates.
+
+  Returns:
+    Scalar regularized transport cost.
+  """
   tiny = jnp.finfo(jnp.float32).tiny
   log_a, log_b = jnp.log(jnp.maximum(a, tiny)), jnp.log(jnp.maximum(b, tiny))
   kernel = -cost / epsilon
   def step(_, state):
+    """Perform one alternating update of the log-domain dual variables."""
     u, v = state
     u = log_a - logsumexp(kernel + v[None, :], axis=1)
     v = log_b - logsumexp(kernel + u[:, None], axis=0)
@@ -93,36 +179,87 @@ def _transport_cost(a, b, cost, epsilon, iterations):
 
 
 def spatial_divergence(prediction, target, measure, mass_scale, config):
-  """Shape comparison on nonnegative, physically weighted column mass."""
+  """Compare predicted and observed horizontal aerosol burden distributions.
+
+  Each field is first converted to physical mass, integrated over model levels,
+  and conservatively aggregated to a coarse global grid. The debiased Sinkhorn
+  divergence then measures geographic displacement while ignoring total-mass
+  differences handled by the separate mass penalty.
+
+  Args:
+    prediction: Predicted aerosol field with batch, time, hybrid, latitude, and
+      longitude dimensions.
+    target: Reference aerosol field on the same coordinates.
+    measure: Geometry converting field values to mass in kg.
+    mass_scale: Characteristic mass scale in kg, used to identify empty fields.
+    config: Loss settings controlling grid spacing, regularization, and solver
+      iterations.
+
+  Returns:
+    Mean nonnegative Sinkhorn divergence over batch and forecast times.
+
+  Raises:
+    ValueError: If any concentration is negative, since Sinkhorn requires
+      nonnegative distributions.
+  """
   dims = ("batch", "time", "hybrid", "lat", "lon")
   pred, truth = array(prediction.transpose(*dims)), array(target.transpose(*dims))
   def check_nonnegative(p, t):
+    """Raise from the JAX callback if either concentration has negatives."""
     if np.any(np.asarray(p) < 0) or np.any(np.asarray(t) < 0):
       raise ValueError("Sinkhorn requires nonnegative concentrations")
   jax.debug.callback(check_nonnegative, jnp.min(pred), jnp.min(truth))
   weight = array(measure.broadcast_like(target).transpose(*dims))
   wlat, wlon, cost = _coarse_grid(tuple(target.lat.values), tuple(target.lon.values), config.sinkhorn_grid_degrees)
   def columns(x):
+    """Integrate levels and conservatively regrid each forecast column."""
     x = jnp.sum(x * weight, axis=2).reshape((-1, len(target.lat), len(target.lon)))
     return jnp.einsum('iy,byx,jx->bij', jnp.asarray(wlat), x, jnp.asarray(wlon)).reshape((-1, cost.shape[0]))
   p, t = columns(pred), columns(truth)
   def one(pair):
+    """Compute debiased transport divergence for one paired field."""
     a, b = pair
     ma, mb = a.sum(), b.sum()
     active = (ma > mass_scale * config.empty_mass_fraction) & (mb > mass_scale * config.empty_mass_fraction)
     a = a / jnp.maximum(ma, 1e-30)
     b = b / jnp.maximum(mb, 1e-30)
     def evaluate(_):
+      """Evaluate transport only when both distributions have mass."""
       ot = lambda x, y: _transport_cost(x, y, jnp.asarray(cost), config.sinkhorn_epsilon, config.sinkhorn_iterations)
       return jnp.maximum(ot(a, b) - 0.5 * ot(a, a) - 0.5 * ot(b, b), 0)
     return jax.lax.cond(active, evaluate, lambda _: jnp.float32(0), operand=None)
-  # Sequential map bounds memory rather than batching large transport matrices.
+  # Process examples sequentially to avoid materializing a batch of large
+  # transport matrices at once.
   return jax.lax.map(one, (p, t)).mean()
 
 
 def objective(predictions, targets, geometry, field_scales, mass_scales,
               log_variances, config=LossConfig(), aerosol_units=None):
-  """Three uncertainty-weighted tasks plus independently weighted mass error."""
+  """Compute the joint weather, aerosol, AOD, and aerosol-mass objective.
+
+  Args:
+    predictions: Model outputs keyed by target variable name.
+    targets: Reference fields with the same names, coordinates, and units as
+      predictions.
+    geometry: Dataset providing the physical mass geometry for aerosol fields.
+    field_scales: Per-field physical-unit error scales, normally target
+      increment standard deviations calculated before any model-space
+      transformation.
+    mass_scales: Per-aerosol burden scales in kg.
+    log_variances: Three learned uncertainty parameters for weather,
+      concentration, and AOD task groups.
+    config: Loss weights and numerical settings. Defaults to ``LossConfig()``.
+    aerosol_units: Optional mapping of aerosol names to units. When omitted,
+      each target field's ``units`` attribute is used.
+
+  Returns:
+    Tuple ``(total_loss, diagnostics)`` where diagnostics maps readable metric
+    names to scalar JAX values.
+
+  Raises:
+    ValueError: If the required weather, aerosol, or AOD target groups are
+      missing, or if aerosol units are unsupported.
+  """
   diagnostics, groups, mass_terms, spatial_terms = {}, [[], [], []], [], []
   for name in targets:
     pred, target = predictions[name], targets[name]
@@ -163,7 +300,8 @@ def objective(predictions, targets, geometry, field_scales, mass_scales,
   task_losses = jnp.stack([jnp.mean(jnp.stack(g)) for g in groups])
   spatial = jnp.mean(jnp.stack(spatial_terms)) if spatial_terms else jnp.float32(0)
   task_losses = task_losses.at[1].add(config.sinkhorn_weight * spatial)
-  # Smooth bounded parameterization avoids dead gradients beyond clipping bounds.
+      # The smooth bound limits uncertainty weighting without zeroing gradients
+      # abruptly as hard clipping would.
   bound = config.log_variance_bound
   log_vars = bound * jnp.tanh(log_variances / bound)
   mass_loss = jnp.mean(jnp.stack(mass_terms))
@@ -176,9 +314,21 @@ def objective(predictions, targets, geometry, field_scales, mass_scales,
 
 
 def forecast_metrics(predictions, targets, inputs):
-  """Physical-unit MSE by lead; persistence uses only the last input frame.
+  """Calculate lead-wise MSE and surface-regime diagnostics.
 
-  Log MSE rather than averaging batch RMSE, so validation can aggregate exactly.
+  Args:
+    predictions: Model forecasts keyed by target variable.
+    targets: Reference forecasts with matching variables and lead times.
+    inputs: Model input dataset; its last time frame provides the persistence
+      baseline and its land-sea mask optionally defines surface regimes.
+
+  Returns:
+    Dictionary of scalar JAX metrics. MSE values are latitude weighted and
+    retained as squared error so validation aggregation remains exact.
+
+  Notes:
+    Persistence uses only the last input frame. Logging MSE instead of batch
+    RMSE allows validation batches to be combined without bias.
   """
   result = {}
   for name in targets:

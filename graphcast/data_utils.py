@@ -11,7 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Dataset utilities."""
+"""Utilities for preparing GraphCast datasets and extracting model batches.
+
+The functions in this module convert forecast timelines into input, target, and
+forcing datasets while preserving the coordinate conventions expected by the
+autoregressive model.
+"""
 
 from typing import Any, Mapping, Sequence, Tuple, Union
 
@@ -331,12 +336,39 @@ def extract_inputs_targets_forcings(
     target_variable_dims: tuple = (),
     extra_dim_sizes: tuple = (),
     ) -> Tuple[xarray.Dataset, xarray.Dataset, xarray.Dataset]:
-  """Extracts inputs, targets and forcings according to requirements."""
+  """Select model inputs, prediction targets, and known future forcings.
+
+  Args:
+    dataset: Xarray dataset containing the required variables and time axes.
+    input_variables: Variable names supplied to the model as historical inputs.
+    target_variables: Variable names the model is trained to predict.
+    forcing_variables: Known variables supplied over the target period.
+    pressure_levels: Pressure levels in hPa retained on the ``level`` axis.
+    input_duration: Length of the historical input window.
+    target_lead_times: Forecast lead times selected for training or evaluation.
+    target_variable_dims: Optional mapping-like tuple of target names to their
+      expected non-horizontal, non-time dimensions. For example, aerosols may
+      use ``("hybrid",)`` while weather fields use ``("level",)``.
+    extra_dim_sizes: Optional tuple of ``(dimension, size)`` pairs validated
+      before extraction.
+
+  Returns:
+    Tuple ``(inputs, targets, forcings)`` of xarray datasets. Inputs contain
+    the history window, targets contain requested forecast times, and forcings
+    contain known variables aligned to those target times.
+
+  Raises:
+    ValueError: If an extra dimension has the wrong size, a target's explicit
+      dimensions do not match, or forcing and target variable sets overlap.
+    KeyError: If a requested variable or pressure level is missing.
+  """
   dataset = dataset.sel(level=list(pressure_levels))
   for dim, size in extra_dim_sizes:
     if dataset.sizes.get(dim) != size:
       raise ValueError(f"Expected {size} entries on {dim}")
   for name, dims in target_variable_dims:
+    # Exclude the common batch/time/grid axes so each target's declared vertical
+    # or category axes can be checked independently of dataset layout order.
     actual = set(dataset[name].dims) - {'batch', 'time', 'lat', 'lon'}
     if actual != set(dims):
       raise ValueError(f"Unexpected target dimensions for {name}: {actual}")

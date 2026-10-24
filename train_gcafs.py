@@ -1,4 +1,9 @@
-"""Train a GCAFS model from prepared cycle-indexed Zarr data."""
+"""Command-line training entry point for GCAFS forecast models.
+
+The configuration YAML controls data splits, model dimensions, loss settings,
+optimization, optional MPI execution, validation cadence, and checkpoint paths.
+Input Zarr data must already satisfy the strict preparation contract.
+"""
 import argparse
 import json
 from pathlib import Path
@@ -11,6 +16,12 @@ from graphcast import gcafs, gcafs_data, gcafs_losses, gcafs_training, graphcast
 
 
 def main():
+  """Load configuration, train the model, validate, and save checkpoints.
+
+  Raises:
+    ValueError: If the train/validation split is empty or a configured training
+      frequency is invalid.
+  """
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument('--config', required=True)
   args = parser.parse_args()
@@ -42,7 +53,8 @@ def main():
                               validation_initializations=valid.init.values.astype(str).tolist())
   trainer = gcafs_training.Trainer(model, task, stats, loss, metadata, training.sample([0]), **optimizer, seed=config.get('seed', 0))
   checkpoint = Path(config.get('checkpoint', 'gcafs_checkpoint.pkl'))
-  # Each rank owns its sampler/RNG state; parameters are synchronized by gradients.
+  # Give each rank its own checkpoint because each rank has a distinct sampler
+  # RNG stream, while train_step synchronizes model gradients across ranks.
   if size > 1:
     checkpoint = checkpoint.with_name(checkpoint.stem + f'.rank{rank}' + checkpoint.suffix)
   if config.get('resume', False):

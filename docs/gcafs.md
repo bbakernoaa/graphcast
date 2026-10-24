@@ -156,17 +156,27 @@ is silently selected. Preserve valid desert/ocean zeros.
 ## Objective and evaluation
 
 Weather and AOD use scaled latitude-weighted MSE. Concentrations use scaled Huber
-error, averaged equally across species and hybrid levels. Error scales come from
-training residual variability. Global aerosol burden is integrated in physical
-units: mixing ratio [kg/kg] times layer air mass [kg], or concentration [kg/m3]
-times cell volume [m3]. Micrograms/m3 are explicitly converted to kg/m3.
+error, averaged equally across species and hybrid levels. Aerosol and AOD model
+inputs are represented as `log1p(value / reference_scale)` before normalization;
+the reference scale is the training mean for each species and hybrid level (AOD
+has one global reference). Means, standard deviations, and residual scales are
+fit on the training split only. Weather fields remain in their original linear
+space. Predictions are decoded before physical-space losses are evaluated.
+Global aerosol burden is integrated in physical units: mixing ratio [kg/kg]
+times layer air mass [kg], or concentration [kg/m3] times cell volume [m3].
+Micrograms/m3 are explicitly converted to kg/m3.
 
 At every lead, the mass term is the species-average absolute burden mismatch,
 divided by each species' training mean absolute burden (minimum `mass_floor_kg`).
 It is **target-burden matching, not exact temporal conservation**: sources,
-deposition, and chemistry can change the GEFS target mass. Negative predictions
-are reported, never silently clipped before integration; a soft mass penalty
-alone does not guarantee nonnegative concentrations.
+deposition, and chemistry can change the GEFS target mass. In transformed space,
+a scaled softplus constrains aerosol and AOD predictions to nonnegative log
+values before the inverse transform. Its transition width is 1% of each field's
+training log-space standard deviation, retaining gradients near zero. This
+keeps decoded values nonnegative before they enter the loss or autoregressive
+feedback. Dataset validation rejects negative observed aerosol or AOD values
+instead of silently changing training targets. Positivity does not replace the
+separate burden-matching loss or guarantee exact conservation.
 
 Three learned bounded log variances balance weather, concentration, and AOD:
 `sum(exp(-s)*L+s) + mass_weight*Lmass`. Their initial values are zero. The mass term

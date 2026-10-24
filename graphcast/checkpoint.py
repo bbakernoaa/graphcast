@@ -11,7 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Serialize and deserialize trees."""
+"""Serialize and deserialize nested mappings and dataclass configurations.
+
+The archive format stores typed values without relying on pickle, allowing
+configuration objects such as ``TaskConfig`` to be restored across compatible
+schema extensions.
+"""
 
 import dataclasses
 import io
