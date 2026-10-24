@@ -246,6 +246,104 @@ def _check_geometry_order(geometry, aerosol_levels):
   return geometry
 
 
+def _coarsen_hybrid_levels(dataset, geometry, target_levels):
+  """Merge adjacent native layers while preserving aerosol column burden.
+
+  Source layers are divided into nearly equal, contiguous groups. Aerosol
+  concentrations are averaged with air-mass weights for mixing ratios or cell-
+  volume weights for volumetric concentrations. Geometry is summed over the
+  same groups, so the resulting coarse layers retain each species' integrated
+  column mass.
+
+  Args:
+    dataset: Prepared dataset with native aerosol fields on ``hybrid``.
+    geometry: Dataset with native ``layer_air_mass`` and/or ``cell_volume``
+      aligned to the aerosol hybrid coordinate.
+    target_levels: Number of coarsened layers to produce.
+
+  Returns:
+    Tuple ``(dataset, geometry)`` with ``target_levels`` hybrid layers labeled
+    consecutively from 1.
+
+  Raises:
+    ValueError: If the target layer count is invalid, geometry is missing or
+      misaligned, or an unsupported variable uses the hybrid dimension.
+  """
+  source_levels = dataset.sizes.get('hybrid', 0)
+  if target_levels < 1 or target_levels > source_levels:
+    raise ValueError('Target hybrid level count must be between 1 and the source count')
+  if not np.array_equal(dataset.hybrid.values, geometry.hybrid.values):
+    raise ValueError('Aerosol and mass geometry hybrid coordinates must match')
+  if target_levels == source_levels:
+    return dataset, geometry
+  if not any(name in geometry for name in ('layer_air_mass', 'cell_volume')):
+    raise ValueError('Vertical coarsening requires layer air mass or cell volume')
+
+  quotient, remainder = divmod(source_levels, target_levels)
+  groups, start = [], 0
+  for index in range(target_levels):
+    width = quotient + (1 if index < remainder else 0)
+    groups.append((start, start + width))
+    start += width
+  new_levels = np.arange(1, target_levels + 1)
+
+  def combine(field, weights=None):
+    """Aggregate a hybrid field over the precomputed contiguous groups."""
+    values = []
+    for level, (first, stop) in zip(new_levels, groups):
+      layer = field.isel(hybrid=slice(first, stop))
+      if weights is None:
+        merged = layer.sum('hybrid')
+      else:
+        weight = weights.isel(hybrid=slice(first, stop))
+        merged = (layer * weight).sum('hybrid') / weight.sum('hybrid')
+      merged.attrs = field.attrs.copy()
+      values.append(merged.expand_dims(hybrid=[level]))
+    return xr.concat(values, dim='hybrid').assign_attrs(field.attrs)
+
+  coarse_geometry = xr.Dataset(attrs=geometry.attrs.copy())
+  for name, measure in geometry.data_vars.items():
+    if 'hybrid' in measure.dims:
+      coarse_geometry[name] = combine(measure)
+    else:
+      coarse_geometry[name] = measure
+
+  coarse_fields = {}
+  for name, field in dataset.data_vars.items():
+    if name in geometry:
+      continue
+    if 'hybrid' not in field.dims:
+      continue
+    if name in gcafs.AEROSOLS:
+      units = field.attrs.get('units', '')
+      measure_name = ('layer_air_mass' if units in ('kg kg-1', 'kg/kg')
+                      else 'cell_volume' if units in
+                      ('kg m-3', 'kg/m3', 'ug m-3', 'µg m-3', 'ug/m3')
+                      else None)
+      if measure_name is None or measure_name not in geometry:
+        raise ValueError(f'Missing compatible mass geometry for {name}')
+      coarse_fields[name] = combine(field, geometry[measure_name])
+    elif name == 'air_density' and 'cell_volume' in coarse_geometry:
+      # Volume-weighted density agrees with the merged layer mass and volume.
+      coarse_fields[name] = combine(field, geometry['cell_volume'])
+    else:
+      raise ValueError(f'No conservative vertical aggregation defined for {name}')
+
+  geometry_names = [name for name in geometry.data_vars if name in dataset]
+  auxiliary = dataset.drop_vars(geometry_names, errors='ignore')
+  if 'hybrid' in auxiliary.dims:
+    auxiliary = auxiliary.drop_dims('hybrid')
+  coarse_dataset = xr.merge(
+      [auxiliary, xr.Dataset(coarse_fields, coords={'hybrid': new_levels})],
+      join='exact', compat='equals')
+  # Attach geometry after the fields have been rebuilt on the new coordinate.
+  coarse_dataset = xr.merge(
+      [coarse_dataset, coarse_geometry.assign_coords(hybrid=new_levels)],
+      join='exact', compat='equals')
+  coarse_dataset.attrs = dataset.attrs.copy()
+  return coarse_dataset, coarse_geometry.assign_coords(hybrid=new_levels)
+
+
 def read_fields(path, specifications, initialization, lead, allow_missing=False):
   """Decode selected fields from a GRIB2 file using exact message metadata.
 
@@ -440,6 +538,17 @@ def _prepare(manifest, output, staging):
                                             ancillary.hybrid_b, cell_areas(lat, lon), dataset.get('air_density'))
     geometry = _check_geometry_order(geometry, dataset.hybrid)
     dataset = xr.merge([dataset, geometry], join='exact', compat='equals')
+  target_hybrid_levels = dict(task.extra_dim_sizes)['hybrid']
+  source_hybrid_levels = dataset.sizes.get('hybrid', 0)
+  if target_hybrid_levels > source_hybrid_levels:
+    raise ValueError('Task requests more aerosol levels than the source archive provides')
+  if target_hybrid_levels < source_hybrid_levels:
+    geometry_names = [name for name in ('layer_air_mass', 'cell_volume')
+                      if name in dataset]
+    if not geometry_names:
+      raise ValueError('Conservative hybrid-level reduction requires mass geometry')
+    dataset, _ = _coarsen_hybrid_levels(
+        dataset, dataset[geometry_names], target_hybrid_levels)
   dataset.attrs.update({k: ancillary.attrs[k] for k in ('ancillary_version', 'ancillary_provenance')})
   dataset.attrs['source'] = json.dumps(manifest, sort_keys=True)
   dataset = gcafs_data.add_clock_features(dataset)

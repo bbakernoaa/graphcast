@@ -264,6 +264,38 @@ def test_area_conservative_regrid_and_hybrid_geometry():
     gcafs_prepare._check_geometry_order(geometry, xr.DataArray([2,1],dims='hybrid'))
 
 
+def test_hybrid_coarsening_preserves_column_aerosol_mass():
+  """Verify 64-to-20 layer merging conserves mixing-ratio and volume mass."""
+  levels = np.arange(1, 65)
+  layer_mass = xr.DataArray(np.arange(2., 66.), dims='hybrid',
+                            coords={'hybrid': levels}, attrs={'units':'kg'})
+  cell_volume = xr.DataArray(np.arange(3., 67.), dims='hybrid',
+                             coords={'hybrid': levels}, attrs={'units':'m3'})
+  dust_mixing_ratio = xr.DataArray(
+      np.arange(1., 65.)*1e-9, dims='hybrid', coords={'hybrid': levels},
+      attrs={'units':'kg kg-1'})
+  dust_concentration = xr.DataArray(
+      np.arange(1., 65.), dims='hybrid', coords={'hybrid': levels},
+      attrs={'units':'ug m-3'})
+  source = xr.Dataset({'dust_1': dust_mixing_ratio,
+                       'dust_2': dust_concentration,
+                       'layer_air_mass': layer_mass,
+                       'cell_volume': cell_volume})
+  geometry = source[['layer_air_mass', 'cell_volume']]
+
+  coarse, coarse_geometry = gcafs_prepare._coarsen_hybrid_levels(
+      source, geometry, target_levels=20)
+
+  assert coarse.sizes['hybrid'] == 20
+  np.testing.assert_array_equal(coarse.hybrid, np.arange(1, 21))
+  before_mixing = float((dust_mixing_ratio*layer_mass).sum())
+  after_mixing = float((coarse.dust_1*coarse_geometry.layer_air_mass).sum())
+  before_volume = float((dust_concentration*cell_volume).sum())
+  after_volume = float((coarse.dust_2*coarse_geometry.cell_volume).sum())
+  np.testing.assert_allclose(after_mixing, before_mixing, rtol=1e-12)
+  np.testing.assert_allclose(after_volume, before_volume, rtol=1e-12)
+
+
 def test_legacy_task_checkpoint_and_extraction():
   """Ensure old task archives and ordinary GraphCast extraction still work."""
   stream = io.BytesIO()
@@ -461,6 +493,8 @@ def test_streaming_preparation_seasonality_and_geometry(tmp_path, monkeypatch):
     monkeypatch: Pytest fixture for substituting deterministic GRIB decoding.
   """
   ds, task = fixture_data()
+  output_task = gcafs.make_task(2, soil_layers=2, hybrid_levels=1,
+                               pressure_levels=(500,850))
   ancillary = ds[list(gcafs.static_variables(task))].copy()
   ancillary['leaf_area_index'] = xr.concat(
       [xr.ones_like(ds.vegetation_cover)*m for m in range(1,13)],
@@ -475,14 +509,22 @@ def test_streaming_preparation_seasonality_and_geometry(tmp_path, monkeypatch):
     frame = ds.sel(init=initialization, lead=np.timedelta64(lead,'h'), drop=True)
     return {n: frame[n] for n in specs}
   monkeypatch.setattr(gcafs_prepare, 'read_fields', read)
-  manifest = dict(task=dict(land_cover_classes=2, soil_layers=2, hybrid_levels=2, pressure_levels=[500,850]),
+  manifest = dict(task=dict(land_cover_classes=2, soil_layers=2, hybrid_levels=1, pressure_levels=[500,850]),
                   resolution=90, initializations=['2020-01-31T18','2020-02-01T00'], leads_hours=[0,3,6],
                   ancillary=str(path), fields={n: {'path':'unused.grib2'} for n in source_names})
   output = tmp_path/'prepared.zarr'
   gcafs_prepare.prepare(manifest, output)
   with xr.open_zarr(output) as result:
-    gcafs_data.validate_dataset(result, task)
+    gcafs_data.validate_dataset(result, output_task)
     assert result.sizes['init'] == 2
+    assert result.sizes['hybrid'] == 1
     assert float(result.leaf_area_index.isel(init=0,lead=0).mean().compute()) == 1
     assert float(result.leaf_area_index.isel(init=0,lead=2).mean().compute()) == 2
     assert set(result.layer_air_mass.dims) == {'init','lead','hybrid','lat','lon'}
+    source_burden = (ds.dust_1.isel(init=0, lead=1) *
+                     ds.layer_air_mass).sum('hybrid')
+    source_burden = gcafs_prepare.regrid_mean(
+        source_burden, result.lat.values, result.lon.values)
+    prepared_burden = (result.dust_1.isel(init=0, lead=1) *
+                       result.layer_air_mass.isel(init=0, lead=1)).sum('hybrid')
+    xr.testing.assert_allclose(source_burden, prepared_burden)

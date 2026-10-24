@@ -27,7 +27,7 @@ WEATHER_2D = ("2m_temperature", "2m_specific_humidity", "surface_pressure",
 WEATHER = WEATHER_3D + WEATHER_2D
 
 
-def make_task(land_cover_classes, soil_layers=4, hybrid_levels=64,
+def make_task(land_cover_classes, soil_layers=4, hybrid_levels=20,
               pressure_levels=gc.PRESSURE_LEVELS_WEATHERBENCH_13,
               surface_conditioning=True):
   """Build the GraphCast task schema for a GCAFS forecasting experiment.
@@ -37,7 +37,8 @@ def make_task(land_cover_classes, soil_layers=4, hybrid_levels=64,
       ``land_cover_fraction`` input.
     soil_layers: Number of soil layers represented by soil moisture and soil
       temperature inputs. Defaults to 4.
-    hybrid_levels: Number of aerosol model levels. Defaults to 64.
+    hybrid_levels: Number of aerosol model levels after any conservative
+      vertical aggregation. Defaults to 20.
     pressure_levels: Pressure levels, in hPa, used by meteorological targets.
       Defaults to the 13-level WeatherBench pressure coordinate.
     surface_conditioning: Whether to include GCAFS surface and seasonal

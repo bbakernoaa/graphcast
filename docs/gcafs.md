@@ -55,7 +55,7 @@ validation. No synthetic zeros substitute for unavailable drivers.
 
 | Fields | Additional dimensions | Role |
 | --- | --- | --- |
-| `dust_1`–`dust_5`, `sea_salt_1`–`sea_salt_5`, `sulfate`, hydrophobic/hydrophilic organic and black carbon | `hybrid` (64) | Inputs and targets |
+| `dust_1`–`dust_5`, `sea_salt_1`–`sea_salt_5`, `sulfate`, hydrophobic/hydrophilic organic and black carbon | `hybrid` (20 model layers) | Inputs and targets; native layers are conservatively merged |
 | `total_aod_550nm` | none | Input and target; total aerosol AOTK band 545–565 nm |
 | temperature, geopotential, u/v winds, vertical velocity, specific humidity | `level` (hPa) | Inputs and targets |
 | 2 m temperature/specific humidity, surface pressure, 10 m u/v winds | none | Inputs and targets |
@@ -137,10 +137,14 @@ inferred from a variable name. The preparer validates initialization and lead.
 
 The ancillary NetCDF contains the static maps, monthly `leaf_area_index` indexed
 by `month=1..12`, and optionally `hybrid_a` [Pa] / `hybrid_b` [1] on `interface`.
-For 64 aerosol levels, provide 65 interface entries with interface coordinates
-`0..64`; differencing then labels layers `1..64` in the same order as the GRIB
-hybrid levels. Reversed or unlabeled interfaces fail validation rather than being
-silently assigned to aerosol layers.
+For 64 native aerosol levels, provide 65 interface entries with interface
+coordinates `0..64`; differencing then labels layers `1..64` in the same order as
+the GRIB hybrid levels. Set `task.hybrid_levels: 20` to merge adjacent native
+layers into 20 groups. Concentrations are averaged using layer air mass or cell
+volume, while geometry is summed over each group to preserve column burden. The
+64 native interfaces remain required to construct geometry before merging.
+Reversed or unlabeled interfaces fail validation rather than being silently
+assigned to aerosol layers.
 Hybrid layer air mass is `area*abs(diff(A+B*surface_pressure))/g`.
 For mass concentration, additionally supply air density on those same hybrid
 levels or supply `cell_volume` directly. Pressure-level density is not a substitute

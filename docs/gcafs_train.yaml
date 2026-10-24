@@ -3,7 +3,7 @@ validation_start: '2025-01-01T00:00:00'
 task:
   land_cover_classes: 17  # Must match the supplied land_class coordinate.
   soil_layers: 4
-  hybrid_levels: 64
+  hybrid_levels: 20  # Adjacent native layers are merged conservatively.
   surface_conditioning: true  # Set false for the surface-input ablation.
 model:
   resolution: 0.5
