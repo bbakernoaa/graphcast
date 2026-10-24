@@ -328,9 +328,18 @@ def extract_inputs_targets_forcings(
     pressure_levels: Tuple[int, ...],
     input_duration: TimedeltaLike,
     target_lead_times: TargetLeadTimes,
+    target_variable_dims: tuple = (),
+    extra_dim_sizes: tuple = (),
     ) -> Tuple[xarray.Dataset, xarray.Dataset, xarray.Dataset]:
   """Extracts inputs, targets and forcings according to requirements."""
   dataset = dataset.sel(level=list(pressure_levels))
+  for dim, size in extra_dim_sizes:
+    if dataset.sizes.get(dim) != size:
+      raise ValueError(f"Expected {size} entries on {dim}")
+  for name, dims in target_variable_dims:
+    actual = set(dataset[name].dims) - {'batch', 'time', 'lat', 'lon'}
+    if actual != set(dims):
+      raise ValueError(f"Unexpected target dimensions for {name}: {actual}")
 
   # "Forcings" include derived variables that do not exist in the original ERA5
   # or HRES datasets, as well as other variables (e.g. tisr) that need to be

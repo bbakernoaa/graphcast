@@ -1,0 +1,34 @@
+data: /path/to/gcafs.zarr
+validation_start: '2025-01-01T00:00:00'
+task:
+  land_cover_classes: 17  # Must match the supplied land_class coordinate.
+  soil_layers: 4
+  hybrid_levels: 64
+  surface_conditioning: true  # Set false for the surface-input ablation.
+model:
+  resolution: 0.5
+  mesh_size: 5
+  latent_size: 512
+  gnn_msg_steps: 16
+  hidden_layers: 1
+  radius_query_fraction_edge_length: 0.6
+rollout_steps: 2
+batch_size: 1
+seed: 0
+steps: 10000
+learning_rate: 0.0001
+weight_decay: 0.0001
+mass_floor_kg: 1.0
+loss:
+  mass_weight: 0.1
+  huber_delta: 1.0
+  log_variance_bound: 5.0
+  sinkhorn_weight: 0.0
+  sinkhorn_epsilon: 0.05
+  sinkhorn_iterations: 50
+  sinkhorn_grid_degrees: 5.0
+checkpoint: /path/to/run/gcafs.pkl
+resume: false
+validation_frequency: 100
+checkpoint_frequency: 100
+mpi: false

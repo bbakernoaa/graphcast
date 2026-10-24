@@ -141,6 +141,9 @@ class TaskConfig:
   forcing_variables: tuple[str, ...]
   pressure_levels: tuple[int, ...]
   input_duration: str
+  # Optional explicit dimensions for non-weather targets (e.g. hybrid aerosols).
+  target_variable_dims: tuple[tuple[str, tuple[str, ...]], ...] = ()
+  extra_dim_sizes: tuple[tuple[str, int], ...] = ()
 
 TASK = TaskConfig(
     input_variables=(
@@ -296,8 +299,17 @@ class GraphCast(predictor_base.Predictor):
         set(task_config.target_variables) - set(ALL_ATMOSPHERIC_VARS))
     num_atmospheric_vars = len(
         set(task_config.target_variables) & set(ALL_ATMOSPHERIC_VARS))
-    num_outputs = (num_surface_vars +
-                   len(task_config.pressure_levels) * num_atmospheric_vars)
+    if task_config.target_variable_dims:
+      dimensions = dict(task_config.target_variable_dims)
+      sizes = dict(task_config.extra_dim_sizes, level=len(task_config.pressure_levels))
+      if not set(dimensions).issubset(task_config.target_variables):
+        raise ValueError("Explicit dimensions include unknown target variables")
+      num_outputs = sum(
+          int(np.prod([sizes[d] for d in dimensions.get(name, ())]))
+          for name in task_config.target_variables)
+    else:
+      num_outputs = (num_surface_vars +
+                     len(task_config.pressure_levels) * num_atmospheric_vars)
 
     # Decoder, which moves data from the mesh back into the grid with a single
     # message passing step.

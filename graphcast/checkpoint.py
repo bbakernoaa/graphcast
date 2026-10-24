@@ -110,6 +110,12 @@ def _convert_types(typ: type[_T], value: Any) -> _T:
   if dataclasses.is_dataclass(typ):
     kwargs = {}
     for f in dataclasses.fields(typ):
+      # Schema additions with explicit defaults remain compatible with older
+      # archives (and empty tuples are omitted by the flattened encoding).
+      if f.name not in value and (
+          f.default is not dataclasses.MISSING or
+          f.default_factory is not dataclasses.MISSING):
+        continue
       # Only support Optional for dataclasses, as numpy can't serialize it
       # directly (without pickle), and dataclasses are the only case where we
       # can know the full set of values and types and therefore know the

@@ -1,0 +1,21 @@
+# CPU validation stack. On GPU systems install the site's matching JAX CUDA
+# build instead of jax[cpu], keeping the JAX 0.4.38 API used by this repository.
+jax[cpu]==0.4.38
+dm-haiku>=0.0.13,<0.1
+optax==0.2.4
+chex==0.1.89
+jraph==0.0.6.dev0
+dm-tree>=0.1.8
+numpy>=1.26,<2.3
+xarray==2024.11.0
+pandas>=2.2,<3
+scipy>=1.11
+dask[array]
+zarr>=2.18,<3
+numcodecs<0.16
+netCDF4
+rtree
+trimesh
+PyYAML
+grib2io==2.8.2
+pytest

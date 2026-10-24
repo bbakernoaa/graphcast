@@ -229,3 +229,8 @@ Use of the third-party materials referred to above may be governed by separate t
 ## Contact
 
 For feedback and questions, contact us at gencast@google.com.
+
+## GCAFS adaptation
+
+See [GCAFS training](docs/gcafs.md) for joint aerosol, AOD, and weather prediction,
+surface conditioning, physical mass penalties, data preparation, and CPU tests.
